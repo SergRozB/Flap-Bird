@@ -3,6 +3,7 @@ import time
 import camera_script
 import map_maker
 import math
+import pathfinding
 
 run = True
 pygame.init()
@@ -15,6 +16,7 @@ black = (0, 0, 0)
 player_spawn_point = (0, 0)
 light_hum_volume = 0.3
 tv_static_volume = 0.4
+tv_static_is_playing = False
 
 ########## SFX ##########
 walking_sound_carpet = pygame.mixer.Sound("Sounds/carpet_footsteps_walking.wav")
@@ -123,13 +125,65 @@ class bird(move_object):
         self.playing_running_sound = False
         self.is_walking = False
         self.is_running = False
+        self.interactable_objects = []
+        self.interacting = False
+        self.has_exit_key = False
+        self.time_since_door_message = 0
 
     def update(self):
         self.check_controls()
         super().update()
         self.rotate_to_mouse()
         self.sound_manager()
-        
+    
+    def move_to_pos(self, pos):
+        self.pos = pos
+        self.hitbox_rect.center = pos
+        self.rect = self.hitbox_rect.copy()
+        self.old_rect = self.hitbox_rect.copy()
+    
+    def interactable_objects_UI(self, camera):
+        for object in self.interactable_objects:
+            #print("object pos:", object.pos, "| player pos:", self.pos, "| dist:", pygame.Vector2.distance_to(self.pos, object.pos))
+            if pygame.Vector2.distance_to(self.pos, object.pos) < 100:
+                object_mask = pygame.mask.from_surface(object.image)
+                object_pos_adjusted = (((object.pos[0])-camera.offset.x)*camera.zoom_level, ((object.pos[1])-camera.offset.y)*camera.zoom_level)
+                offset = 52
+                object_outline = [(((p[0] + object.pos[0])-camera.offset.x)*camera.zoom_level-offset, 
+                                   ((p[1] + object.pos[1])-camera.offset.y)*camera.zoom_level-offset) for p in object_mask.outline()]
+                #object_outline = [(p[0] + object_pos_adjusted[0], p[1] + object_pos_adjusted[1]) for p in object_mask.outline()]
+                #print("objects outline:", object_outline)
+                pygame.draw.lines(screen, (0, 255, 0), False, object_outline, 3)
+                if not object.has_been_interacted_with:
+                    font = pygame.font.SysFont("cambria", 30)
+                    text = font.render("Press 'E' to interact", True, (100, 255, 80))
+                    text_pos = (object_pos_adjusted[0]-offset, object_pos_adjusted[1]-offset)
+                    rect_offset_x = 135
+                    rect_offset_y = 30
+                    pygame.draw.rect(screen, "grey", pygame.Rect(text_pos[0] - rect_offset_x, text_pos[1] - rect_offset_y, 275, 64))
+                    text_rect = text.get_rect(center=text_pos)
+                    screen.blit(text, text_rect)
+                if self.interacting:
+                    if not object.has_been_interacted_with:
+                        object.has_been_interacted_with = True
+                    if object.name == "exit_door":
+                        if self.has_exit_key:
+                            object.action(self)
+                        else:
+                            self.time_since_door_message = time.time()
+                    elif object.name == "key_card":
+                        object.action(self)
+            if time.time() - self.time_since_door_message < 5:
+                self.blit_top_screen_text("It appears the door needs a key card to open.")
+
+    def blit_top_screen_text(self, text_string):
+        font = pygame.font.SysFont("cambria", 30)
+        text = font.render(text_string, True, (100, 255, 80))
+        rect_height = 64
+        text_pos = (screenW/2, rect_height/2)
+        text_rect = text.get_rect(center=text_pos)
+        screen.blit(text, text_rect)
+
     def sound_manager(self):
         """Manages the sound effects for the player."""
         if self.pos.x < map_maker.danger_section_start_pos[0]:
@@ -192,6 +246,11 @@ class bird(move_object):
             self.direction.y = 1
             self.is_walking = True
         
+        if keys[pygame.K_e]:
+            self.interacting = True
+        else:
+            self.interacting = False
+        
         if keys[pygame.K_LSHIFT]:
             self.speed = 200
             if self.direction.length() > 0:
@@ -218,10 +277,80 @@ class bird(move_object):
         self.angle = math.degrees(math.atan2(yDist, xDist)) + 90
         self.image = pygame.transform.rotate(self.base_image, -self.angle)
         self.rect = self.image.get_rect(center = self.hitbox_rect.center)
-        #startPosX = (self.hitbox_rect.centerx - camera.offset.x) * zoomLevel
-        #startPosY = (self.hitbox_rect.centery - camera.offset.y) * zoomLevel
+        #startPosX = (self.hitbox_rect.centerx - camera.offset.x) * camera.zoom_level
+        #startPosY = (self.hitbox_rect.centery - camera.offset.y) * camera.zoom_level
         #pygame.draw.line(screen, "green", (startPosX, startPosY), (startPosX + self.lookDirection.x * 20, startPosY + self.lookDirection.y * 20)) 
         
+class monster(move_object):
+    def __init__(self, startingPos, path_finder, target_object):
+        super().__init__(startingPos, "SpriteImages/bird_top_down.png")
+        self.hitbox_rect.width = 16
+        self.hitbox_rect.height = 16
+        self.speed = 100
+        self.pathTarget = None
+        self.timeSincePathfind = 0 # Records the time since the last path find operation
+        self.pathfindRate = 0.2 # Controls how often the survivor can pathfind in seconds
+        self.path_find = path_finder
+        self.target = target_object
+        self.override = False
+
+    def FollowPath(self):
+        # Removes a cell from the path list if collided with
+        if len(self.path_find.path) == 1 or self.override:
+            self.pathTarget = self.target
+        else:
+            self.pathTarget = self.path_find.path[0]
+            if self.hitbox_rect.colliderect(self.path_find.path[0].rect):
+                self.path_find.path.remove(self.path_find.path[0]) 
+                self.pathTarget = self.path_find.path[0]   
+    
+    def RotateToTarget(self):
+        # Rotates the survivor to the target object, but moves it towards the path target
+        # The path target is generally the A* path
+        x = (self.hitbox_rect.centerx - camera.offset.x) * camera.zoom_level
+        y = (self.hitbox_rect.centery - camera.offset.y) * camera.zoom_level
+        Tx, Ty = self.target.rect.center
+        pTx, pTy = self.pathTarget.rect.center
+        Tx = (Tx - camera.offset.x) * camera.zoom_level
+        Ty = (Ty - camera.offset.y) * camera.zoom_level
+        pTx = (pTx - camera.offset.x) * camera.zoom_level
+        pTy = (pTy - camera.offset.y) * camera.zoom_level
+        xDist = Tx - x
+        yDist = Ty - y
+        xpDist = pTx - x
+        ypDist = pTy - y
+        self.lookDirection = pygame.math.Vector2(xDist, yDist)
+        if xDist != 0 or yDist != 0:
+            self.lookDirection = self.lookDirection.normalize()
+        #startPosX = (self.hitboxRect.centerx - camera.offset.x) * camera.zoom_level
+        #startPosY = (self.hitboxRect.centery - camera.offset.y) * camera.zoom_level
+        #pygame.draw.line(screen, "red", (startPosX, startPosY), (startPosX + self.lookDirection.x * 20, startPosY + self.lookDirection.y * 20)) 
+        self.moveAngle = math.degrees(math.atan2(ypDist, xpDist))  
+        self.angle = math.degrees(math.atan2(yDist, xDist))  
+        velX = self.speed * math.cos(math.radians(self.moveAngle))
+        velY = self.speed * math.sin(math.radians(self.moveAngle))
+        self.direction = pygame.math.Vector2(velX, velY)
+        self.image = pygame.transform.rotate(self.base_image, -self.angle - 90)
+        self.rect = self.image.get_rect(center = self.hitbox_rect.center)
+        self.rect.center = self.hitbox_rect.center
+    
+    def update(self):
+        super().update()
+        if (time.time() - self.timeSincePathfind) >= self.pathfindRate and not self.override:
+            self.path_find.Pathfind(self.hitbox_rect, self.target.hitbox_rect)
+            #cProfile.runctx('self.pathFind.Pathfind(self.hitbox_rect, self.target.hitbox_rect)', globals(), locals(), sort='cumtime')
+            self.override = self.path_find.override
+            self.timeSincePathfind = time.time()
+        else:
+            show_path_sprites.empty()
+
+        if len(self.path_find.path) > 0:
+            self.FollowPath()
+        else:
+            self.pathTarget = self.target
+
+        self.RotateToTarget()
+        print("monster pos:", self.pos, "| player pos:", player.pos)
 
 ########### FUNCTIONS ###########
 
@@ -268,17 +397,30 @@ def reduce_lights_volume():
 
 def reduce_tv_static_volume():
     """Reduces the volume of the TV static sound when the player is far from the TV static object."""
-    global tv_static_sound
+    global tv_static_is_playing
     if player.pos.x >= map_maker.danger_section_start_pos[0]:
+        if not tv_static_is_playing:
+            tv_static_sound.play(-1)
+            tv_static_is_playing = True
+            tv_static_sound.set_volume(0)
         max_distance = 350
         distance_to_tv = pygame.Vector2.distance_to(player.pos, map_maker.tv_static_pos)
         if distance_to_tv < max_distance:
             volume = (1 - (distance_to_tv / max_distance)) * tv_static_volume
             tv_static_sound.set_volume(volume)
+    elif tv_static_is_playing:
+        tv_static_is_playing = False
+        tv_static_sound.stop()
 
+def initialise_pathfinding(obstacle_group, path_sprites_group, show_path_sprites_group):
+        pathfinding.CreateObstacleMap((200,200), 32, obstacle_group, path_sprites_group, 0, 0)
+        path_find = pathfinding.Pathfinding((200, 200), show_path_sprites_group, path_sprites)
+        return path_find
+        
 ########## INITIALIZATIONS ##########
-wall_list, floor_list, object_list, player_spawn_point = map_maker.create_map(map_maker.map_img)
+wall_list, floor_list, object_list, player_spawn_point, monster_spawn_point, player_interactable_objects = map_maker.create_map(map_maker.map_img)
 player = bird(player_spawn_point)
+player.interactable_objects = player_interactable_objects
 camera = camera_script.camera(player, (screenW, screenH))
 
 live_sprites = pygame.sprite.Group()
@@ -286,6 +428,8 @@ live_sprites.add(player)
 all_sprites = pygame.sprite.Group()
 floor_sprites = pygame.sprite.Group()
 collision_list = pygame.sprite.Group()
+path_sprites = pygame.sprite.Group()
+show_path_sprites = pygame.sprite.Group()
 top_layer = pygame.sprite.Group()
 
 for wall_sprite in wall_list:
@@ -301,6 +445,10 @@ for object_sprite in object_list:
 player.define_collision_list(collision_list)
 top_layer.add(player)
 clock = pygame.time.Clock()
+#path_finding = initialise_pathfinding(collision_list, path_sprites, show_path_sprites)
+#path_finding.CreateLocalPathMap()
+#entity = monster(monster_spawn_point, path_finding, player)
+#live_sprites.add(entity)
 ########## MAIN LOOP ##########
 
 def backrooms_game(screen):
@@ -309,7 +457,6 @@ def backrooms_game(screen):
     pygame.mixer.music.load("Sounds/light_hum.wav")
     pygame.mixer.music.set_volume(light_hum_volume)
     pygame.mixer.music.play(-1)
-    tv_static_sound.play(-1)
     while run:
         clock.tick(60)
         dt = time.time() - last_time
@@ -325,6 +472,9 @@ def backrooms_game(screen):
         update_sprites(live_sprites)
         reduce_lights_volume()
         reduce_tv_static_volume()
+        player.interactable_objects_UI(camera)
+        #print("sprites:", show_path_sprites)
+        #draw_sprites(show_path_sprites, screen, camera.offset, camera.zoom_level)
         pygame.display.update()
 
 backrooms_game(screen)

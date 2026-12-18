@@ -1,5 +1,6 @@
 import pygame
 from PIL import Image
+
 map_img = Image.open("SpriteImages/map_img.png")
 
 black = (0, 0, 0, 255)
@@ -7,10 +8,12 @@ white = (255, 255, 255, 255)
 grey = (105, 105, 105, 255)
 blue = (91, 110, 225, 255)
 purple = (150, 30, 180, 255)
+monster_spawn_colour = (255, 160, 0, 255)
 danger_section_colour = (160, 140, 140, 255)
 danger_section_start_pos = (0, 0)
 tv_static_colour = (100, 30, 150, 255)
 tv_static_pos = (0, 0)
+interactable_objects = [(110, 100, 100, 255), (100, 255, 80, 255)]
 objects_dict = {
     (23, 195, 230, 255): ("SpriteImages/sink.png", True),
     (200, 140, 0, 255): ("SpriteImages/bicycle_accident.png", False),
@@ -24,7 +27,8 @@ objects_dict = {
     (120, 20, 20, 255): ("SpriteImages/blood_splatter_4.png", False),
     (255, 0, 220, 255): ("SpriteImages/wires_1.png", False),
     (100, 30, 150, 255): ("SpriteImages/tv.png", True),
-    (110, 100, 100, 255): ("SpriteImages/exit_door.png", True)
+    (110, 100, 100, 255): ("SpriteImages/exit_door.png", True),
+    (100, 255, 80, 255): ("SpriteImages/key_card.png", False)
 }
 colours_in_transparent_zone = [(240, 10, 60, 255), (160, 30, 60, 255)]
 
@@ -70,7 +74,7 @@ class floor(pygame.sprite.Sprite):
         self.old_rect = self.hitbox_rect.copy()
 
 class any_object(pygame.sprite.Sprite):
-    def __init__(self, starting_pos, image_path="SpriteImages/Default.png", has_collisions=True):
+    def __init__(self, starting_pos, image_path="SpriteImages/Default.png", has_collisions=True, interactable=False, object_name="None"):
         super().__init__()
         self.pos = pygame.math.Vector2(starting_pos[0], starting_pos[1])
         self.image = pygame.image.load(image_path).convert_alpha()
@@ -79,7 +83,21 @@ class any_object(pygame.sprite.Sprite):
         self.rect = self.hitbox_rect.copy()
         self.old_rect = self.hitbox_rect.copy()
         self.can_collide = has_collisions
-
+        if interactable:
+            self.has_been_interacted_with = False
+            self.name = object_name
+    
+    def action(self, player):
+        if self.name == "exit_door":
+            self.image = pygame.image.load("SpriteImages/nothing.png").convert_alpha()
+            self.base_image = self.image
+            player.interactable_objects.remove(self)
+            del player.local_rects[self]
+        elif self.name == "key_card":
+            self.image = pygame.image.load("SpriteImages/nothing.png").convert_alpha()
+            self.base_image = self.image
+            player.has_exit_key = True
+            player.interactable_objects.remove(self)
 
 def wall_sprite_manager(wall_list, map_list, width, height):
     for wall_sprite in wall_list:
@@ -393,8 +411,10 @@ def create_map(map_img):
         (0, 0): ("SpriteImages/quarter_floor.png", 0),
         (0, height-1): ("SpriteImages/quarter_floor.png", 90)
     }
+    player_interactable_objects = []
     danger_secion_x_value = 0
     spawn_point = (0, 0)
+    monster_spawn_point = (0, 0)
     for y in range(height):
         map_list.append([])
         for x in range(width):
@@ -408,6 +428,9 @@ def create_map(map_img):
             elif colour == blue:
                 spawn_point = (x*offset, y*offset)
                 floor_list.append(floor((x*offset, y*offset), (x, y)))
+            elif colour == monster_spawn_colour:
+                monster_spawn_point = (x*offset, y*offset)
+                floor_list.append(floor((x*offset, y*offset), (x, y)))
             elif colour == white:
                 floor_list.append(floor((x*offset, y*offset), (x, y)))
             elif colour == purple:
@@ -416,7 +439,17 @@ def create_map(map_img):
                 if colour == tv_static_colour:
                     tv_static_pos = (x*offset, y*offset)
                 image_path, has_collisions = objects_dict[colour]
-                object_list.append(any_object((x*offset, y*offset), image_path, has_collisions))
+                if colour in interactable_objects:
+                    if colour == (110, 100, 100, 255):
+                        current_object = any_object((x*offset, y*offset), image_path, has_collisions, True, "exit_door")
+                    elif colour == (100, 255, 80, 255):
+                        current_object = any_object((x*offset, y*offset), image_path, has_collisions, True, "key_card")
+                    else:
+                        current_object = any_object((x*offset, y*offset), image_path, has_collisions, True)
+                    object_list.append(current_object)
+                    player_interactable_objects.append(current_object)
+                else:
+                    object_list.append(any_object((x*offset, y*offset), image_path, has_collisions))
                 if colour not in colours_in_transparent_zone:
                     floor_list.append(floor((x*offset, y*offset), (x, y)))
             elif colour == danger_section_colour:
@@ -427,4 +460,4 @@ def create_map(map_img):
                 floor_list.append(floor((x*offset, y*offset), (x, y), "SpriteImages/wall_surrounded.png"))
     floor_sprite_manager(floor_list, map_list, width, height, danger_secion_x_value)
     wall_sprite_manager(wall_list, map_list, width, height)
-    return wall_list, floor_list, object_list, spawn_point
+    return wall_list, floor_list, object_list, spawn_point, monster_spawn_point, player_interactable_objects
